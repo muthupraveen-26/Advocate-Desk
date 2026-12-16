@@ -1,0 +1,57 @@
+version: '3.8'
+
+# Local development / single-host deployment helpers.
+#
+# IMPORTANT: copy the root .env.example to .env (ignored by git) and replace
+# every placeholder with a strong, unique value before starting:
+#   POSTGRES_USER=advocatedesk
+#   POSTGRES_PASSWORD=<strong random password>
+#   POSTGRES_DB=advocatedesk
+#   REDIS_PASSWORD=<strong random password>
+#
+# The API currently uses a SQLite Prisma datasource. The postgres service is
+# retained for environments that migrate the datasource before scaling the API
+# to multiple instances. Redis is used by the distributed rate limiter.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: advocate-desk-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: advocate-desk-redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+  redis_data:

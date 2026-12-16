@@ -1,0 +1,1180 @@
+// ADVOCATE DESK — Prisma Schema (SQLite for development)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  // SQLite relative paths are resolved from this schema file's directory
+  // (api/prisma), so the default below points at api/prisma/dev.db.
+  // Set DATABASE_URL to override (e.g. file:/data/advocate.db on a mounted disk).
+  url      = env("DATABASE_URL")
+}
+
+// ─── ENUMS (SQLite: stored as String) ───────────────────────────────────────
+
+// UserRole: SUPER_ADMIN | ADVOCATE | STAFF
+// CaseStatus: ACTIVE | PENDING | DISPOSED | CLOSED | TRANSFERRED | STAYED | ARCHIVED
+// CasePriority: LOW | MEDIUM | HIGH | URGENT
+// TaskStatus: NOT_STARTED | IN_PROGRESS | COMPLETED | PENDING | OVERDUE | CANCELLED
+// TaskPriority: LOW | MEDIUM | HIGH | URGENT
+// PaymentStatus: PAID | PARTIALLY_PAID | PENDING
+// PaymentMethod: CASH | BANK_TRANSFER | UPI | CHEQUE | DEMAND_DRAFT | OTHER
+// DocumentType: MAIN_PETITION | IA_PETITION | AFFIDAVIT | COUNTER_PETITION | ...
+// HearingType: FIRST_HEARING | EVIDENCE | ARGUMENTS | JUDGMENT | ORDERS | MENTION | OTHER
+// LegalReferenceType: ACT | SECTION | JUDGMENT | CASE_LAW | LEGAL_NOTE | CITATION | BOOKMARK | OTHER
+// NotificationType: HEARING_REMINDER | TASK_REMINDER | TASK_OVERDUE | PAYMENT_REMINDER | SYSTEM
+// NotificationChannel: IN_APP | EMAIL | PUSH
+// NotificationStatus: PENDING | SENT | FAILED | READ
+// TemplatePricingType: FREE | PAID
+// TemplateModerationStatus: NOT_REQUIRED | PENDING | APPROVED | REJECTED
+// EarningStatus: PENDING | SETTLED
+// PayoutStatus: PENDING | PAID | CANCELLED
+
+// ─── USERS & AUTH ────────────────────────────────────────────────────────────
+
+model User {
+  id                  String    @id @default(uuid())
+  email               String    @unique
+  passwordHash        String
+  role                String    @default("ADVOCATE")
+  // JSON array of administrator permission keys (see auth/admin-permissions.ts).
+  // Only meaningful for role=ADMIN; SUPER_ADMIN implicitly holds every key.
+  permissions         String    @default("[]")
+  // Incremented on every privilege change / forced sign-out. Access tokens
+  // carry this value and become invalid as soon as it differs from the DB.
+  sessionVersion      Int       @default(0)
+  isActive            Boolean   @default(true)
+  isEmailVerified     Boolean   @default(false)
+  emailVerifiedAt     DateTime?
+  emailVerifyToken    String?
+  emailVerifyExpiry   DateTime?
+  resetPasswordToken  String?
+  resetPasswordExpiry DateTime?
+  mfaEnabled          Boolean   @default(false)
+  mfaSecret           String?
+  mfaPendingSecret    String?
+  refreshToken        String?
+  lastLoginAt         DateTime?
+  // Brute-force protection for the admin portal (and any account).
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+  passwordChangedAt   DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  deletedAt           DateTime?
+
+  advocateProfile AdvocateProfile?
+  staffAccount    StaffAccount?
+  notifications   Notification[]
+  auditLogs       AuditLog[]
+  settings        UserSettings?
+  emailOtps       EmailOtp[]
+
+  @@index([email])
+  @@map("users")
+}
+
+// Phase 6 — future-ready Email OTP storage.
+//
+// Only a keyed hash of the OTP is stored; the raw code never touches the
+// database. Rows are single-use, expire, and are superseded when a new code is
+// issued. This table is unused while EMAIL_OTP_ENABLED is false.
+model EmailOtp {
+  id           String    @id @default(uuid())
+  email        String
+  userId       String?
+  user         User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose      String    @default("LOGIN")
+  codeHash     String
+  expiresAt    DateTime
+  attempts     Int       @default(0)
+  maxAttempts  Int       @default(5)
+  consumedAt   DateTime?
+  lastSentAt   DateTime  @default(now())
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([email, purpose, createdAt])
+  @@index([expiresAt])
+  @@map("email_otps")
+}
+
+model AdvocateProfile {
+  id     String @id @default(uuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Permanent internal business identifier (ADV-000001). Assigned once and
+  // never derived from the advocate's name, email or mobile number.
+  advocateCode     String? @unique
+  name             String
+  barCouncilNumber String?
+  enrollmentNumber String?
+  designation      String?
+  specialization   String?
+  experience       Int?
+  profilePhoto     String?
+  bio              String?
+
+  officeName    String?
+  officeAddress String?
+  officePhone   String?
+  officeMobile  String  @default("")
+  officeEmail   String?
+  officeWebsite String?
+  officeLogo    String?
+
+  language String @default("en")
+  theme    String @default("dark")
+  timezone String @default("Asia/Kolkata")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  courts            Court[]
+  cases             Case[]
+  clients           Client[]
+  documents         Document[]
+  tasks             Task[]
+  reminders         Reminder[]
+  calendarEvents    CalendarEvent[]
+  payments          Payment[]
+  expenses          Expense[]
+  legalReferences   LegalReference[]
+  documentTemplates DocumentTemplate[]
+  staffAccounts     StaffAccount[]
+  courtCategories   CourtCategory[]
+  documentPayments  DocumentPayment[]
+  documentDownloads DocumentDownload[]
+  documentRevisions DocumentRevision[]
+  speechLogs        SpeechRecognitionLog[]
+  documentSettings  DocumentSettings?
+  uploadedEarnings  TemplateEarning[] @relation("TemplateEarnings")
+  purchasedEarnings TemplateEarning[] @relation("TemplatePurchases")
+  payouts           AdvocatePayout[]  @relation("Payouts")
+  templateReports   TemplateReport[]  @relation("TemplateReporter")
+  refundRequests    RefundRequest[]
+
+  @@index([userId])
+  @@map("advocate_profiles")
+}
+
+// ─── STAFF ───────────────────────────────────────────────────────────────────
+
+model StaffAccount {
+  id          String           @id @default(uuid())
+  userId      String           @unique
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  advocateId  String
+  advocate    AdvocateProfile  @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  name        String
+  phone       String?
+  isActive    Boolean          @default(true)
+  permissions StaffPermission?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  deletedAt   DateTime?
+
+  @@index([advocateId])
+  @@map("staff_accounts")
+}
+
+model StaffPermission {
+  id              String       @id @default(uuid())
+  staffId         String       @unique
+  staff           StaffAccount @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  viewCases       Boolean      @default(true)
+  addCases        Boolean      @default(false)
+  editCases       Boolean      @default(false)
+  uploadDocuments Boolean      @default(false)
+  manageHearings  Boolean      @default(false)
+  addHearingNotes Boolean      @default(false)
+  manageTasks     Boolean      @default(false)
+  viewClients     Boolean      @default(true)
+  manageCalendar  Boolean      @default(false)
+  viewFinancials  Boolean      @default(false)
+  updatedAt       DateTime     @updatedAt
+
+  @@map("staff_permissions")
+}
+
+// ─── COURTS ──────────────────────────────────────────────────────────────────
+
+model CourtCategory {
+  id         String          @id @default(uuid())
+  advocateId String
+  advocate   AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  name       String
+  nameTA     String?
+  sortOrder  Int             @default(0)
+  isDefault  Boolean         @default(false)
+  isActive   Boolean         @default(true)
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  courts Court[]
+
+  @@unique([advocateId, name])
+  @@index([advocateId])
+  @@map("court_categories")
+}
+
+model Court {
+  id         String          @id @default(uuid())
+  advocateId String
+  advocate   AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  categoryId String
+  category   CourtCategory   @relation(fields: [categoryId], references: [id])
+  name       String
+  location   String?
+  district   String?
+  state      String          @default("Tamil Nadu")
+  isActive   Boolean         @default(true)
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  cases Case[]
+
+  @@index([advocateId])
+  @@index([categoryId])
+  @@map("courts")
+}
+
+// ─── CASES ───────────────────────────────────────────────────────────────────
+
+model Case {
+  id         String          @id @default(uuid())
+  advocateId String
+  advocate   AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  courtId    String?
+  court      Court?          @relation(fields: [courtId], references: [id])
+
+  caseTitle    String
+  caseNumber   String
+  caseType     String
+  cnrNumber    String?
+  filingNumber String?
+  filingDate   DateTime?
+
+  petitionerName        String
+  respondentName        String
+  oppositePartyAdvocate String?
+
+  description String?
+  status      String  @default("ACTIVE")
+  priority    String  @default("MEDIUM")
+  // Phase 5: simple advocate-side tracker. No amounts or ledger.
+  feeStatus   String  @default("PENDING")
+
+  nextHearingDate DateTime?
+  notes           String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  clientCases            ClientCase[]
+  hearings               Hearing[]
+  documents              Document[]
+  tasks                  Task[]
+  payments               Payment[]
+  connectedCasesAsParent ConnectedCase[] @relation("ParentCase")
+  connectedCasesAsChild  ConnectedCase[] @relation("ChildCase")
+
+  @@index([advocateId])
+  @@index([courtId])
+  @@index([status])
+  @@index([nextHearingDate])
+  @@index([caseNumber])
+  @@map("cases")
+}
+
+model ConnectedCase {
+  id               String   @id @default(uuid())
+  parentCaseId     String
+  parentCase       Case     @relation("ParentCase", fields: [parentCaseId], references: [id])
+  childCaseId      String
+  childCase        Case     @relation("ChildCase", fields: [childCaseId], references: [id])
+  relationshipType String
+  notes            String?
+  createdAt        DateTime @default(now())
+
+  @@unique([parentCaseId, childCaseId])
+  @@index([parentCaseId])
+  @@map("connected_cases")
+}
+
+// ─── CLIENTS ─────────────────────────────────────────────────────────────────
+
+model Client {
+  id             String          @id @default(uuid())
+  advocateId     String
+  advocate       AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  name           String
+  phone          String
+  whatsapp       String?
+  email          String?
+  address        String?
+  additionalInfo String?
+  notes          String?
+  // Phase 5: simple advocate-side tracker. No amounts or ledger.
+  feeStatus      String          @default("PENDING")
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  deletedAt      DateTime?
+
+  clientCases ClientCase[]
+  payments    Payment[]
+  tasks       Task[]
+
+  @@index([advocateId])
+  @@index([name])
+  @@index([phone])
+  @@map("clients")
+}
+
+model ClientCase {
+  id        String   @id @default(uuid())
+  clientId  String
+  client    Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  caseId    String
+  case      Case     @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  isPrimary Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@unique([clientId, caseId])
+  @@index([clientId])
+  @@index([caseId])
+  @@map("client_cases")
+}
+
+// ─── HEARINGS ────────────────────────────────────────────────────────────────
+
+model Hearing {
+  id              String    @id @default(uuid())
+  caseId          String
+  case            Case      @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  hearingDate     DateTime
+  hearingType     String    @default("OTHER")
+  purpose         String?
+  proceedings     String?
+  notes           String?
+  privateNotes    String?
+  ordersPassedOn  String?
+  nextHearingDate DateTime?
+  remarks         String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  documents HearingDocument[]
+
+  @@index([caseId])
+  @@index([hearingDate])
+  @@map("hearings")
+}
+
+model HearingDocument {
+  id         String   @id @default(uuid())
+  hearingId  String
+  hearing    Hearing  @relation(fields: [hearingId], references: [id], onDelete: Cascade)
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+  createdAt  DateTime @default(now())
+
+  @@unique([hearingId, documentId])
+  @@map("hearing_documents")
+}
+
+// ─── DOCUMENTS ───────────────────────────────────────────────────────────────
+
+model Document {
+  id              String            @id @default(uuid())
+  advocateId      String
+  advocate        AdvocateProfile   @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  caseId          String?
+  case            Case?             @relation(fields: [caseId], references: [id])
+  name            String
+  originalName    String
+  type            String            @default("OTHER")
+  category        String            @default("OTHER")
+  mimeType        String
+  fileSize        Int
+  storageKey      String
+  thumbnailKey    String?
+  editorContent   String?
+  previewText     String?
+  wordCount       Int               @default(0)
+  pageCount       Int?
+  status          String            @default("DRAFT")
+  paymentStatus   String            @default("UNPAID")
+  paidAt          DateTime?
+  isGenerated     Boolean           @default(false)
+  generatedFrom   String?
+  generatedValues String?
+  currentVersion  Int               @default(1)
+  lastSavedAt     DateTime?
+  pdfStorageKey   String?
+  isTemplate      Boolean           @default(false)
+  templateId      String?
+  template        DocumentTemplate? @relation(fields: [templateId], references: [id])
+
+  // Payment & revision entitlement (Rooted in the ₹10 per generated document payment).
+  // revisionLimit / revisionsUsed / revisionExpiresAt describe the two free
+  // saved revisions granted for 12 hours from the verified payment timestamp.
+  paymentId          String?
+  revisionLimit      Int       @default(0)
+  revisionsUsed      Int       @default(0)
+  revisionExpiresAt  DateTime?
+  originalTemplateId String?
+
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  deletedAt       DateTime?
+
+  versions         DocumentVersion[]
+  hearingDocuments HearingDocument[]
+  payments         DocumentPayment[]
+  downloads        DocumentDownload[]
+  revisions        DocumentRevision[]
+
+  @@index([advocateId])
+  @@index([caseId])
+  @@index([type])
+  @@index([category])
+  @@index([paymentStatus])
+  @@index([isGenerated])
+  @@index([templateId])
+  @@index([paymentStatus, revisionExpiresAt])
+  @@map("documents")
+}
+
+model DocumentVersion {
+  id         String   @id @default(uuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  version    Int
+  storageKey String
+  fileSize   Int
+  notes      String?
+  createdAt  DateTime @default(now())
+
+  revisions DocumentRevision[]
+
+  @@index([documentId])
+  @@map("document_versions")
+}
+
+model DocumentTemplate {
+  id               String            @id @default(uuid())
+  advocateId       String?
+  advocate         AdvocateProfile?  @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  categoryId       String?
+  categoryRel      TemplateCategory? @relation(fields: [categoryId], references: [id])
+  scope            String            @default("PRIVATE") // GLOBAL | PRIVATE
+  // `name` is the English display name (legacy records already store it here).
+  // `nameTA` is the optional Tamil display name used for bilingual search.
+  name             String
+  nameTA           String?
+  category         String            @default("OTHER")
+  description      String?
+  originalName     String?
+  storageKey       String
+  fileSize         Int
+  mimeType         String
+  previewText      String?
+  pageCount        Int?
+  placeholderCount Int               @default(0)
+  placeholders     String            @default("[]")
+  isActive         Boolean           @default(true)
+  isDefault        Boolean           @default(false)
+  assignedToAll    Boolean           @default(true)
+
+  // ── Per-template pricing & marketplace visibility ─────────────────────────
+  // price is in paise (₹10 = 1000). NULL price (or pricingType FREE) means the
+  // template itself is free; only platform download fees may still apply.
+  pricingType      String            @default("FREE") // FREE | PAID
+  price            Int?
+  // Marketplace: advocates may share their uploaded template with all users.
+  // Admin templates are always listed (when published). Advocate templates go
+  // live once listed AND (if moderation is enabled) approved by an admin.
+  listed           Boolean           @default(false)
+  moderationStatus String            @default("NOT_REQUIRED") // NOT_REQUIRED | PENDING | APPROVED | REJECTED
+  moderationNote   String?
+  downloadCount    Int               @default(0)
+
+  version          Int               @default(1)
+  createdByUserId  String?
+  updatedByUserId  String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  deletedAt        DateTime?
+
+  documents Document[]
+  versions  TemplateVersion[]
+  earnings  TemplateEarning[]
+  reports   TemplateReport[]
+
+  @@index([advocateId])
+  @@index([categoryId])
+  @@index([scope])
+  @@index([category])
+  @@index([name])
+  @@index([nameTA])
+  @@index([listed])
+  @@index([moderationStatus])
+  @@index([pricingType])
+  @@map("document_templates")
+}
+
+model TemplateCategory {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  nameTA      String?
+  description String?
+  icon        String?
+  color       String?
+  sortOrder   Int      @default(0)
+  isDefault   Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  templates DocumentTemplate[]
+
+  @@map("template_categories")
+}
+
+model TemplateVersion {
+  id              String           @id @default(uuid())
+  templateId      String
+  template        DocumentTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  version         Int
+  storageKey      String
+  fileSize        Int
+  mimeType        String
+  notes           String?
+  createdByUserId String?
+  createdAt       DateTime         @default(now())
+
+  @@unique([templateId, version])
+  @@index([templateId])
+  @@map("template_versions")
+}
+
+model DocumentPayment {
+  id            String          @id @default(uuid())
+  advocateId    String
+  advocate      AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  documentId    String
+  document      Document        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  orderId       String          @unique
+  paymentId     String?         @unique
+  amount        Int             @default(1000)
+  currency      String          @default("INR")
+  // Immutable price/template snapshot captured when the order is created. A
+  // later change to platform pricing must never alter historical purchases.
+  templateId    String?
+  templateName  String?
+  templateNameTA String?
+  templateType  String?         // ADMIN | CUSTOM
+  priceSource   String?         // ADMIN_TEMPLATE | CUSTOM_TEMPLATE | TEMPLATE_OVERRIDE
+  // Razorpay environment used for this order (test | live). Kept so test and
+  // live transactions can be separated in reporting.
+  mode          String          @default("test")
+  // CREATED | PENDING | PROCESSING | SUCCESSFUL | FAILED | CANCELLED | REFUNDED
+  status        String          @default("CREATED")
+  method        String?
+  receipt       String?
+  signature     String?
+  failureReason String?
+  notes         String?
+  // Raw gateway status (e.g. created/authorized/captured/failed/refunded).
+  gatewayStatus String?
+  refundId      String?
+  // Amount actually refunded by the most recent refund (paise).
+  refundAmount  Int?
+  // Cumulative amount refunded across every processed refund. Used to prevent
+  // over-refunding partial payments.
+  refundedTotal Int             @default(0)
+  refundedAt    DateTime?
+  paidAt        DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  downloads      DocumentDownload[]
+  webhookLogs    PaymentWebhookLog[]
+  revisions      DocumentRevision[]
+  earnings       TemplateEarning[]
+  refundRequests RefundRequest[]
+
+  @@index([advocateId])
+  @@index([documentId])
+  @@index([status])
+  @@index([templateId])
+  @@index([templateType])
+  @@index([mode])
+  @@index([paidAt])
+  @@map("document_payments")
+}
+
+// Platform-wide configuration for the template marketplace. Enforced as a
+// singleton row (id = "default"). Commission is in whole percent (0–100) and
+// is configured by the admin — never assumed in code.
+model PlatformSettings {
+  id                        String   @id @default("default")
+  // Fallback price (paise) for generated documents whose template has no
+  // explicit price. Kept for backwards compatibility with the original ₹10.
+  defaultTemplatePrice      Int      @default(1000)
+  // Legacy commission field retained for database compatibility. Advocate
+  // template sales are platform revenue only; this value is not used for
+  // payouts (there is no advocate revenue-sharing workflow).
+  advocateRevenuePercent    Int      @default(0)
+  // Service/download fee (paise) charged for working copies of ADVOCATE-owned
+  // templates. Admin-controlled; the entire amount is platform revenue.
+  advocateTemplateFee       Int      @default(1000)
+  moderationEnabled         Boolean  @default(false)
+  payoutPolicy              String?
+  // How long a verified purchase keeps re-download access. 0 = lifetime
+  // (the default). When > 0, downloads after this many days require a new
+  // verified payment. Admin-configurable — never assumed in code.
+  purchaseAccessDays        Int      @default(0)
+  // Optional configured recipient for operational admin notifications such as
+  // refund requests. Falls back to ADMIN_EMAILS when empty. Never hardcoded.
+  adminNotificationEmail    String?
+  updatedByUserId           String?
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  @@map("platform_settings")
+}
+
+// A user report against a marketplace template (plagiarism, offensive or
+// incorrect content, broken file, etc.). Admins triage and resolve reports.
+model TemplateReport {
+  id                 String           @id @default(uuid())
+  templateId         String
+  template           DocumentTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  reporterAdvocateId String
+  reporter           AdvocateProfile  @relation("TemplateReporter", fields: [reporterAdvocateId], references: [id], onDelete: Cascade)
+  reason             String
+  details            String?
+  status             String           @default("OPEN") // OPEN | RESOLVED | DISMISSED
+  resolutionNote     String?
+  resolvedByUserId   String?
+  resolvedAt         DateTime?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  @@index([templateId])
+  @@index([reporterAdvocateId])
+  @@index([status])
+  @@map("template_reports")
+}
+
+// One row per PAID document payment, recording the revenue split between the
+// platform and the advocate who uploaded the source template. Only created
+// when a payment covers a marketplace template that belongs to another
+// advocate and carries an explicit price.
+model TemplateEarning {
+  id                 String           @id @default(uuid())
+  paymentRecordId    String           @unique
+  payment            DocumentPayment  @relation(fields: [paymentRecordId], references: [id], onDelete: Cascade)
+  templateId         String
+  template           DocumentTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  // Advocate who uploaded the marketplace template (the earner).
+  uploaderAdvocateId String
+  uploader           AdvocateProfile  @relation("TemplateEarnings", fields: [uploaderAdvocateId], references: [id], onDelete: Cascade)
+  // Advocate who paid to download the working copy.
+  buyerAdvocateId    String
+  buyer              AdvocateProfile  @relation("TemplatePurchases", fields: [buyerAdvocateId], references: [id], onDelete: Cascade)
+  grossAmount        Int
+  advocatePercent    Int
+  advocateAmount     Int
+  platformAmount     Int
+  status             String           @default("PENDING") // PENDING | SETTLED (settled by payout)
+  payoutId           String?
+  payout             AdvocatePayout?  @relation(fields: [payoutId], references: [id])
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  @@index([templateId])
+  @@index([uploaderAdvocateId])
+  @@index([buyerAdvocateId])
+  @@index([payoutId])
+  @@index([status])
+  @@map("template_earnings")
+}
+
+// A withdrawal/settlement batch for an advocate's accumulated earnings.
+// Admin creates the payout (PENDING) and marks it PAID once the money moves.
+model AdvocatePayout {
+  id              String           @id @default(uuid())
+  advocateId      String
+  advocate        AdvocateProfile  @relation("Payouts", fields: [advocateId], references: [id], onDelete: Cascade)
+  amount          Int
+  status          String           @default("PENDING") // PENDING | PAID | CANCELLED
+  method          String?
+  reference       String?
+  notes           String?
+  earnings        TemplateEarning[]
+  createdByUserId String?
+  paidAt          DateTime?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([advocateId])
+  @@index([status])
+  @@map("advocate_payouts")
+}
+
+// Immutable audit trail of every post-payment revision committed for a
+// generated document. The two free revisions included in the ₹10 payment are
+// enforced from the document counters; this table records each commit.
+model DocumentRevision {
+  id          String           @id @default(uuid())
+  documentId  String
+  document    Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  advocateId  String
+  advocate    AdvocateProfile  @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  paymentId   String?
+  payment     DocumentPayment? @relation(fields: [paymentId], references: [id])
+  revisionNo  Int
+  versionId   String?
+  version     DocumentVersion? @relation(fields: [versionId], references: [id])
+  storageKey  String
+  fileSize    Int
+  notes       String?
+  ipAddress   String?
+  userAgent   String?
+  savedAt     DateTime         @default(now())
+
+  @@unique([documentId, revisionNo])
+  @@index([documentId])
+  @@index([advocateId])
+  @@map("document_revisions")
+}
+
+model DocumentDownload {
+  id         String           @id @default(uuid())
+  documentId String
+  document   Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  paymentId  String?
+  payment    DocumentPayment? @relation(fields: [paymentId], references: [id])
+  advocateId String
+  advocate   AdvocateProfile  @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  format     String
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime         @default(now())
+
+  @@index([documentId])
+  @@index([advocateId])
+  @@map("document_downloads")
+}
+
+model PaymentWebhookLog {
+  id          String           @id @default(uuid())
+  paymentId   String?
+  payment     DocumentPayment? @relation(fields: [paymentId], references: [id])
+  // Razorpay's X-Razorpay-Event-Id. Unique so retried deliveries are handled
+  // idempotently (multiple NULLs are allowed for legacy rows).
+  eventId     String?          @unique
+  event       String
+  payload     String
+  signatureOk Boolean          @default(false)
+  status      String           @default("RECEIVED") // RECEIVED | PROCESSED | IGNORED | FAILED
+  error       String?
+  processedAt DateTime?
+  createdAt   DateTime         @default(now())
+
+  @@index([paymentId])
+  @@index([event])
+  @@map("payment_webhook_logs")
+}
+
+// An advocate-initiated refund request. One request per payment record. The
+// actual gateway refund is only initiated by a SUPER_ADMIN after review, and a
+// request only becomes PROCESSED when Razorpay confirms the refund.
+model RefundRequest {
+  id                  String          @id @default(uuid())
+  paymentRecordId     String          @unique
+  payment             DocumentPayment @relation(fields: [paymentRecordId], references: [id], onDelete: Cascade)
+  advocateId          String
+  advocate            AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  requestedAmount     Int
+  processedAmount     Int             @default(0)
+  reason              String
+  explanation         String?
+  // REQUESTED | UNDER_REVIEW | APPROVED | PROCESSING | PROCESSED | FAILED | REJECTED
+  status              String          @default("REQUESTED")
+  adminNote           String?
+  reviewedByUserId    String?
+  reviewedAt          DateTime?
+  approvedByUserId    String?
+  approvedAt          DateTime?
+  rejectedAt          DateTime?
+  razorpayRefundId    String?         @unique
+  refundGatewayStatus String?
+  processedAt         DateTime?
+  failureReason       String?
+  adminEmailSent      Boolean         @default(false)
+  adminEmailError     String?
+  advocateEmailSent   Boolean         @default(false)
+  advocateEmailError  String?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@index([advocateId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("refund_requests")
+}
+
+// Append-only audit trail for payment, webhook, refund and paid-download
+// events. Intentionally has no foreign keys so gateway-originated events
+// (which have no authenticated actor) can still be recorded forever.
+model PaymentAuditLog {
+  id              String   @id @default(uuid())
+  action          String
+  entityType      String
+  entityId        String?
+  orderId         String?
+  paymentId       String?
+  refundId        String?
+  actorUserId     String?
+  actorRole       String?
+  actorAdvocateId String?
+  metadata        String?
+  ipAddress       String?
+  userAgent       String?
+  createdAt       DateTime @default(now())
+
+  @@index([action])
+  @@index([orderId])
+  @@index([paymentId])
+  @@index([refundId])
+  @@index([createdAt])
+  @@map("payment_audit_logs")
+}
+
+// Atomic monotonic counters (e.g. the permanent Advocate ID sequence). Rows are
+// incremented inside a database transaction so concurrent registrations cannot
+// receive the same value.
+model AppCounter {
+  key       String   @id
+  value     Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@map("app_counters")
+}
+
+model SpeechRecognitionLog {
+  id               String          @id @default(uuid())
+  advocateId       String
+  advocate         AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  documentId       String?
+  language         String
+  provider         String          @default("browser-web-speech")
+  transcriptLength Int             @default(0)
+  durationMs       Int?
+  status           String          @default("COMPLETED")
+  error            String?
+  createdAt        DateTime        @default(now())
+
+  @@index([advocateId])
+  @@index([documentId])
+  @@map("speech_recognition_logs")
+}
+
+model FontAsset {
+  id               String   @id @default(uuid())
+  family           String   @unique
+  displayName      String
+  fileName         String
+  storageKey       String
+  publicUrl        String
+  mimeType         String
+  fileSize         Int
+  isActive         Boolean  @default(true)
+  uploadedByUserId String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@map("font_assets")
+}
+
+model DocumentSettings {
+  id                 String          @id @default(uuid())
+  advocateId         String          @unique
+  advocate           AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  defaultFontFamily  String          @default("Times New Roman")
+  defaultFontSize    Int             @default(12)
+  defaultPageSize    String          @default("A4")
+  defaultOrientation String          @default("portrait")
+  autoSaveSeconds    Int             @default(30)
+  updatedAt          DateTime        @updatedAt
+
+  @@map("document_settings")
+}
+
+// ─── TASKS ───────────────────────────────────────────────────────────────────
+
+model Task {
+  id          String          @id @default(uuid())
+  advocateId  String
+  advocate    AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  caseId      String?
+  case        Case?           @relation(fields: [caseId], references: [id])
+  clientId    String?
+  client      Client?         @relation(fields: [clientId], references: [id])
+  title       String
+  description String?
+  status      String          @default("PENDING")
+  priority    String          @default("MEDIUM")
+  dueDate     DateTime?
+  dueTime     String?
+  // Optional reminder instant. A durable Reminder row is maintained for it.
+  reminderAt  DateTime?
+  assignedTo  String?
+  completedAt DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  deletedAt   DateTime?
+
+  reminders Reminder[]
+
+  @@index([advocateId])
+  @@index([caseId])
+  @@index([clientId])
+  @@index([status])
+  @@index([dueDate])
+  @@index([reminderAt])
+  @@map("tasks")
+}
+
+// ─── REMINDERS ───────────────────────────────────────────────────────────────
+
+model Reminder {
+  id          String          @id @default(uuid())
+  advocateId  String
+  advocate    AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  taskId      String?
+  task        Task?           @relation(fields: [taskId], references: [id])
+  title       String
+  message     String?
+  scheduledAt DateTime
+  channels    String          @default("IN_APP")
+  isCancelled Boolean         @default(false)
+  firedAt     DateTime?
+  bullJobId   String?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  logs ReminderLog[]
+
+  @@index([advocateId])
+  @@index([scheduledAt, isCancelled])
+  @@map("reminders")
+}
+
+model ReminderLog {
+  id         String    @id @default(uuid())
+  reminderId String
+  reminder   Reminder  @relation(fields: [reminderId], references: [id], onDelete: Cascade)
+  channel    String
+  status     String    @default("PENDING")
+  sentAt     DateTime?
+  error      String?
+  createdAt  DateTime  @default(now())
+
+  @@unique([reminderId, channel])
+  @@index([reminderId])
+  @@map("reminder_logs")
+}
+
+// ─── NOTIFICATIONS ────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String
+  title     String
+  message   String
+  data      String?
+  // Idempotency key so the reminder worker can never create the same
+  // notification twice (e.g. reminder:<id>, hearing:<case>:<date>).
+  dedupeKey String?   @unique
+  isRead    Boolean   @default(false)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([isRead])
+  @@map("notifications")
+}
+
+// ─── CALENDAR ────────────────────────────────────────────────────────────────
+
+model CalendarEvent {
+  id          String          @id @default(uuid())
+  advocateId  String
+  advocate    AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  startDate   DateTime
+  endDate     DateTime?
+  allDay      Boolean         @default(false)
+  eventType   String
+  color       String?
+  caseId      String?
+  taskId      String?
+  hearingId   String?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([advocateId])
+  @@index([startDate])
+  @@map("calendar_events")
+}
+
+// ─── PAYMENTS & FINANCE ───────────────────────────────────────────────────────
+
+model Payment {
+  id              String          @id @default(uuid())
+  advocateId      String
+  advocate        AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  clientId        String?
+  client          Client?         @relation(fields: [clientId], references: [id])
+  caseId          String?
+  case            Case?           @relation(fields: [caseId], references: [id])
+  description     String
+  totalAgreedFees Float           @default(0)
+  amountPaid      Float
+  paymentDate     DateTime
+  method          String          @default("CASH")
+  status          String          @default("PAID")
+  notes           String?
+  receiptNumber   String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  @@index([advocateId])
+  @@index([clientId])
+  @@index([caseId])
+  @@map("payments")
+}
+
+model Expense {
+  id          String          @id @default(uuid())
+  advocateId  String
+  advocate    AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  description String
+  amount      Float
+  category    String
+  date        DateTime
+  notes       String?
+  receiptKey  String?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([advocateId])
+  @@index([date])
+  @@map("expenses")
+}
+
+// ─── LEGAL REFERENCE LIBRARY ──────────────────────────────────────────────────
+
+model LegalReference {
+  id           String          @id @default(uuid())
+  advocateId   String
+  advocate     AdvocateProfile @relation(fields: [advocateId], references: [id], onDelete: Cascade)
+  title        String
+  type         String          @default("OTHER")
+  content      String?
+  citation     String?
+  externalUrl  String?
+  tags         String          @default("[]")
+  isBookmarked Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  deletedAt    DateTime?
+
+  @@index([advocateId])
+  @@index([type])
+  @@map("legal_references")
+}
+
+// ─── AUDIT LOGS ───────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  // Role held by the actor at the time of the action. Stored separately so a
+  // later role change cannot rewrite the history of who was allowed to act.
+  actorRole String?
+  action    String
+  entity    String
+  entityId  String?
+  // SUCCESS | DENIED | FAILED
+  result    String?
+  oldValues String?
+  newValues String?
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([action])
+  @@index([result])
+
+  @@index([userId])
+  @@index([entity])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ─── SECURITY EVENTS ──────────────────────────────────────────────────────────
+
+// Anonymous or pre-authentication security events (for example a failed login
+// for an unknown email) cannot reference a User row. They are stored here so
+// brute-force and enumeration attempts are still auditable. Never store
+// passwords, tokens or legal content in this table.
+model SecurityEvent {
+  id        String   @id @default(uuid())
+  action    String
+  email     String?
+  userId    String?
+  actorRole String?
+  result    String   @default("SUCCESS")
+  reason    String?
+  ipAddress String?
+  userAgent String?
+  metadata  String?
+  createdAt DateTime @default(now())
+
+  @@index([action])
+  @@index([email])
+  @@index([createdAt])
+  @@map("security_events")
+}
+
+// ─── USER SETTINGS ────────────────────────────────────────────────────────────
+
+model UserSettings {
+  id                  String   @id @default(uuid())
+  userId              String   @unique
+  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  language            String   @default("en")
+  theme               String   @default("dark")
+  timezone            String   @default("Asia/Kolkata")
+  emailNotifications  Boolean  @default(true)
+  pushNotifications   Boolean  @default(true)
+  inAppNotifications  Boolean  @default(true)
+  browserNotifications Boolean @default(true)
+  defaultReminderDays String   @default("[7,3,1]")
+  updatedAt           DateTime @updatedAt
+
+  @@map("user_settings")
+}
